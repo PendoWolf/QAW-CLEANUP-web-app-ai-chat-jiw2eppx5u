@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { errorStatusOf, trackEvent } from "../analytics/pendo";
 import { sendAssistantMessage, type ChatMessage } from "../api/assistant";
 
 const SUGGESTED_PROMPTS = [
@@ -6,6 +7,9 @@ const SUGGESTED_PROMPTS = [
   "What should I pack for a week in Iceland?",
   "Find a cheaper alternative to Paris in spring",
 ];
+
+/** Where a prompt came from: typed into the message box, or a suggested prompt. */
+type PromptSource = "typed" | "suggested_prompt";
 
 function newConversationId(): string {
   return crypto.randomUUID();
@@ -23,7 +27,7 @@ export function AssistantPanel({ onClose }: { onClose: () => void }) {
   const [thinking, setThinking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const send = async (text: string) => {
+  const send = async (text: string, promptSource: PromptSource) => {
     const prompt = text.trim();
     if (prompt === "" || thinking) return;
     const userMessage: ChatMessage = { id: crypto.randomUUID(), role: "user", content: prompt };
@@ -32,11 +36,31 @@ export function AssistantPanel({ onClose }: { onClose: () => void }) {
     setDraft("");
     setError(null);
     setThinking(true);
+    const turnNumber = conversation.filter((message) => message.role === "user").length;
+    const startedAt = performance.now();
     try {
       const reply = await sendAssistantMessage(conversationId, conversation);
       setMessages((current) => [...current, reply.message]);
+      // The Tripwise Assistant answered the prompt and its reply is in the conversation.
+      trackEvent("assistant_reply_received", {
+        conversationId,
+        turnNumber,
+        promptSource,
+        suggestedPrompt: promptSource === "suggested_prompt" ? prompt : "",
+        promptLength: prompt.length,
+        replyLength: reply.message.content.length,
+        responseTimeMs: Math.round(performance.now() - startedAt),
+      });
     } catch (e) {
       setError((e as Error).message);
+      // The assistant request failed and the panel shows an error.
+      trackEvent("assistant_reply_failed", {
+        conversationId,
+        turnNumber,
+        promptSource,
+        errorStatus: errorStatusOf(e),
+        responseTimeMs: Math.round(performance.now() - startedAt),
+      });
     } finally {
       setThinking(false);
     }
@@ -44,7 +68,7 @@ export function AssistantPanel({ onClose }: { onClose: () => void }) {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void send(draft);
+    void send(draft, "typed");
   };
 
   const startNewChat = () => {
@@ -73,7 +97,12 @@ export function AssistantPanel({ onClose }: { onClose: () => void }) {
             Ask me anything about planning a trip.
             <div className="suggestions">
               {SUGGESTED_PROMPTS.map((prompt) => (
-                <button key={prompt} type="button" className="secondary" onClick={() => void send(prompt)}>
+                <button
+                  key={prompt}
+                  type="button"
+                  className="secondary"
+                  onClick={() => void send(prompt, "suggested_prompt")}
+                >
                   {prompt}
                 </button>
               ))}
